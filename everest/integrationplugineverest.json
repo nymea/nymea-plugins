@@ -270,8 +270,48 @@
                             "defaultValue": 0
                         }
                     ],
-                    "settingsTypes": [],
+                    "settingsTypes": [
+                        {
+                            "id": "646a6edc-1bdc-424c-92b6-19d47c320be3",
+                            "name": "accessMode",
+                            "displayName": "Charging access",
+                            "type": "QString",
+                            "defaultValue": "free",
+                            "allowedValues": [
+                                "free",
+                                "rfid"
+                            ],
+                            "stateTypeId": "89b2cead-8c03-4a4f-addb-b8781ca1bc8e"
+                        }
+                    ],
                     "stateTypes": [
+                        {
+                            "id": "89b2cead-8c03-4a4f-addb-b8781ca1bc8e",
+                            "name": "accessMode",
+                            "displayName": "Charging access",
+                            "type": "QString",
+                            "defaultValue": "free",
+                            "possibleValues": [
+                                {
+                                    "value": "free",
+                                    "displayName": "Free charging"
+                                },
+                                {
+                                    "value": "rfid",
+                                    "displayName": "RFID or app"
+                                }
+                            ],
+                            "writable": true,
+                            "displayNameAction": "Set charging access"
+                        },
+                        {
+                            "id": "aa3e07ae-1b78-46d6-9d0d-bc376dfe203d",
+                            "name": "rfidEnrollmentAvailable",
+                            "displayName": "RFID enrollment available",
+                            "type": "bool",
+                            "cached": false,
+                            "defaultValue": false
+                        },
                         {
                             "id": "ff8c4bda-6e29-400e-ab6e-da991d8a80d0",
                             "name": "connected",
@@ -1085,8 +1125,48 @@
                             "readOnly": true
                         }
                     ],
-                    "settingsTypes": [],
+                    "settingsTypes": [
+                        {
+                            "id": "16c7614c-3b55-4152-8a2b-157c44ff5bab",
+                            "name": "accessMode",
+                            "displayName": "Charging access",
+                            "type": "QString",
+                            "defaultValue": "free",
+                            "allowedValues": [
+                                "free",
+                                "rfid"
+                            ],
+                            "stateTypeId": "f10da7ff-4e16-4a06-b764-e386330356b6"
+                        }
+                    ],
                     "stateTypes": [
+                        {
+                            "id": "f10da7ff-4e16-4a06-b764-e386330356b6",
+                            "name": "accessMode",
+                            "displayName": "Charging access",
+                            "type": "QString",
+                            "defaultValue": "free",
+                            "possibleValues": [
+                                {
+                                    "value": "free",
+                                    "displayName": "Free charging"
+                                },
+                                {
+                                    "value": "rfid",
+                                    "displayName": "RFID or app"
+                                }
+                            ],
+                            "writable": true,
+                            "displayNameAction": "Set charging access"
+                        },
+                        {
+                            "id": "56991b55-1b8f-4e46-8f72-289bfbd95783",
+                            "name": "rfidEnrollmentAvailable",
+                            "displayName": "RFID enrollment available",
+                            "type": "bool",
+                            "cached": false,
+                            "defaultValue": false
+                        },
                         {
                             "id": "7289ecfe-27e2-4e80-8b43-919226810b2e",
                             "name": "firmwareVersion",

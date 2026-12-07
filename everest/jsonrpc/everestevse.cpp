@@ -77,6 +77,16 @@ EverestEvse::EverestEvse(EverestJsonRpcClient *client, Thing *thing, QObject *pa
     }
 }
 
+bool EverestEvse::statusKnown() const
+{
+    return m_statusKnown;
+}
+
+bool EverestEvse::pluggedIn() const
+{
+    return m_pluggedIn;
+}
+
 int EverestEvse::index() const
 {
     return m_index;

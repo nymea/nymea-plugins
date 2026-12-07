@@ -36,6 +36,8 @@ public:
     explicit EverestEvse(EverestJsonRpcClient *client, Thing *thing, QObject *parent = nullptr);
 
     int index() const;
+    bool statusKnown() const;
+    bool pluggedIn() const;
 
     EverestJsonRpcReply *setChargingAllowed(bool allowed);
     EverestJsonRpcReply *setACChargingCurrent(double current);

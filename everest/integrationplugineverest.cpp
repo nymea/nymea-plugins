@@ -59,7 +59,8 @@ void IntegrationPluginEverest::init()
     connect(m_rfidProvider, &RfidProviderClient::availabilityChanged, this, &IntegrationPluginEverest::updateRfidAvailability);
     connect(m_rfidProvider, &RfidProviderClient::tagDetected, this, [this](const QString &code, const QVariantMap &) {
         Thing *target = rfidTarget();
-        if (!target)
+        if (!target || (target->stateValue("accessMode").toString() != QStringLiteral("rfid")
+                        && !target->stateValue("rfidEnrollmentActive").toBool()))
             return;
         const EventType eventType = target->thingClass().eventTypes().findByName("tagDetected");
         emit emitEvent(Event(eventType.id(), target->id(),
@@ -559,8 +560,35 @@ void IntegrationPluginEverest::setupThing(ThingSetupInfo *info)
 
         connection->addThing(thing);
         if (isRfidThingClass(thing->thingClassId())) {
+            const QString configuredMode = thing->setting("accessMode").toString();
+            thing->setStateValue("accessMode", configuredMode == QStringLiteral("rfid")
+                                    ? QStringLiteral("rfid") : QStringLiteral("free"));
+            connect(thing, &Thing::settingChanged, thing, [this, thing](const ParamTypeId &id, const QVariant &value) {
+                if (thing->thingClass().settingsTypes().findById(id).name() != "accessMode"
+                        || m_settingUpdates.contains(thing))
+                    return;
+                const QString mode = value.toString();
+                const QString accepted = thing->stateValue("accessMode").toString();
+                if ((mode == QStringLiteral("free") || mode == QStringLiteral("rfid"))
+                        && canChangeAccessMode(thing)) {
+                    applyAccessMode(thing, mode);
+                } else {
+                    qCWarning(dcEverest()) << "Rejecting access mode setting for" << thing << mode;
+                    m_settingUpdates.insert(thing);
+                    thing->setSettingValue("accessMode", accepted);
+                    m_settingUpdates.remove(thing);
+                }
+            });
+            if (configuredMode != QStringLiteral("free") && configuredMode != QStringLiteral("rfid")) {
+                m_settingUpdates.insert(thing);
+                thing->setSettingValue("accessMode", QStringLiteral("free"));
+                m_settingUpdates.remove(thing);
+            }
             connect(thing, &Thing::stateValueChanged, thing, [this, thing](const StateTypeId &stateTypeId, const QVariant &value) {
-                if (thing->thingClass().getStateType(stateTypeId).name() != "authorizedUsername")
+                const QString name = thing->thingClass().getStateType(stateTypeId).name();
+                if (name == "connected" || name == "pluggedIn" || name == "rfidEnrollmentActive")
+                    updateRfidAvailability();
+                if (name != "authorizedUsername")
                     return;
                 if (!value.toString().isEmpty())
                     m_hmiAuthorizedThings.insert(thing);
@@ -575,9 +603,11 @@ void IntegrationPluginEverest::setupThing(ThingSetupInfo *info)
                         if (m_hmiRequests.at(i).thing == thing && m_hmiRequests.at(i).indication == "AuthRequired")
                             m_hmiRequests.removeAt(i);
                     }
-                } else if (thing->stateValue("rfidAvailable").toBool() && !m_hmiAuthorizedThings.contains(thing)) {
+                } else if (thing->stateValue("accessMode").toString() == QStringLiteral("rfid")
+                           && thing->stateValue("rfidAvailable").toBool() && !m_hmiAuthorizedThings.contains(thing)) {
                     enqueueHmiIndication(thing, "AuthRequired");
                 }
+                updateRfidAvailability();
             });
         }
         QTimer::singleShot(0, this, &IntegrationPluginEverest::updateRfidAvailability);
@@ -590,11 +620,35 @@ void IntegrationPluginEverest::executeAction(ThingActionInfo *info)
     if (isRfidThingClass(info->thing()->thingClassId())) {
         ActionTypes actionTypes = info->thing()->thingClass().actionTypes();
         const ActionType actionType = actionTypes.findById(info->action().actionTypeId());
+        if (actionType.name() == "accessMode") {
+            const QString mode = info->action().paramValue(actionType.paramTypes().findByName("accessMode").id()).toString();
+            if (mode != QStringLiteral("free") && mode != QStringLiteral("rfid")) {
+                info->finish(Thing::ThingErrorInvalidParameter);
+            } else if (info->thing()->stateValue("accessMode").toString() != mode
+                       && !canChangeAccessMode(info->thing())) {
+                info->finish(Thing::ThingErrorThingInUse);
+            } else {
+                applyAccessMode(info->thing(), mode);
+                m_settingUpdates.insert(info->thing());
+                info->thing()->setSettingValue("accessMode", mode);
+                m_settingUpdates.remove(info->thing());
+                info->finish(Thing::ThingErrorNoError);
+            }
+            return;
+        }
         QString indication;
         if (actionType.name() == "rfidEnrollmentActive") {
             const bool active = info->action().paramValue(actionType.paramTypes().findByName("rfidEnrollmentActive").id()).toBool();
+            if (active && !info->thing()->stateValue("rfidEnrollmentAvailable").toBool()) {
+                info->finish(Thing::ThingErrorHardwareNotAvailable);
+                return;
+            }
             indication = active ? "TagEnrollmentActive" : "TagEnrollmentInactive";
         } else if (actionType.name() == "tagAccepted" || actionType.name() == "tagRejected") {
+            if (info->thing()->stateValue("accessMode").toString() != QStringLiteral("rfid")) {
+                info->finish(Thing::ThingErrorNoError);
+                return;
+            }
             indication = actionType.name() == "tagAccepted" ? "AuthAccepted" : "AuthRejected";
         }
         if (!indication.isEmpty()) {
@@ -832,6 +886,8 @@ void IntegrationPluginEverest::executeAction(ThingActionInfo *info)
 void IntegrationPluginEverest::thingRemoved(Thing *thing)
 {
     m_hmiAuthorizedThings.remove(thing);
+    m_modeGenerations.remove(thing);
+    m_settingUpdates.remove(thing);
     qCDebug(dcEverest()) << "Remove thing" << thing;
 
     if (thing->thingClassId() == everestMqttThingClassId) {
@@ -891,16 +947,61 @@ void IntegrationPluginEverest::updateRfidAvailability()
 {
     Thing *target = rfidTarget();
     for (Thing *thing : myThings()) {
-        if (isRfidThingClass(thing->thingClassId()))
+        if (isRfidThingClass(thing->thingClassId())) {
             thing->setStateValue("rfidAvailable", thing == target && m_rfidProvider->ready());
+            EverestConnection *connection = m_everstConnections.value(myThings().findById(thing->parentId()));
+            EverestEvse *evse = connection ? connection->getEvse(thing) : nullptr;
+            thing->setStateValue("rfidEnrollmentAvailable", thing == target && m_rfidProvider->ready()
+                                 && thing->stateValue("connected").toBool() && evse && evse->statusKnown()
+                                 && !evse->pluggedIn()
+                                 && (thing->stateValue("accessMode").toString() == QStringLiteral("free")
+                                     || thing->stateValue("accessMode").toString() == QStringLiteral("rfid")));
+        }
     }
+}
+
+bool IntegrationPluginEverest::canChangeAccessMode(Thing *thing) const
+{
+    EverestConnection *connection = m_everstConnections.value(myThings().findById(thing->parentId()));
+    EverestEvse *evse = connection ? connection->getEvse(thing) : nullptr;
+    return evse && thing->stateValue("connected").toBool() && evse->statusKnown() && !evse->pluggedIn();
+}
+
+void IntegrationPluginEverest::applyAccessMode(Thing *thing, const QString &mode)
+{
+    if (thing->stateValue("accessMode").toString() == mode)
+        return;
+    ++m_modeGenerations[thing];
+    m_hmiAuthorizedThings.remove(thing);
+    QList<QPointer<ThingActionInfo>> canceledActions;
+    for (int i = m_hmiRequests.size() - 1; i >= 0; --i) {
+        if (m_hmiRequests.at(i).thing == thing) {
+            canceledActions.append(m_hmiRequests.at(i).info);
+            m_hmiRequests.removeAt(i);
+        }
+    }
+    for (const QPointer<ThingActionInfo> &info : canceledActions) {
+        if (info && !info->isFinished())
+            info->finish(Thing::ThingErrorHardwareNotAvailable);
+    }
+    const bool enrollmentActive = thing->stateValue("rfidEnrollmentActive").toBool()
+            || m_hmiActiveEnrollmentThing == thing;
+    thing->setStateValue("rfidEnrollmentActive", false);
+    thing->setStateValue("authorizedUsername", QString());
+    thing->setStateValue("authorizedDisplayName", QString());
+    thing->setStateValue("authorizedTagHash", QString());
+    thing->setStateValue("accessMode", mode);
+    updateRfidAvailability();
+    if (enrollmentActive)
+        enqueueHmiIndication(thing, "TagEnrollmentInactive");
 }
 
 void IntegrationPluginEverest::enqueueHmiIndication(Thing *thing, const QString &indication, ThingActionInfo *info)
 {
     EverestConnection *connection = m_everstConnections.value(myThings().findById(thing->parentId()));
     m_hmiRequests.enqueue({thing, info, indication, info != nullptr, connection,
-                          connection ? connection->property("rfidDiscoveryGeneration").toULongLong() : 0});
+                          connection ? connection->property("rfidDiscoveryGeneration").toULongLong() : 0,
+                          m_modeGenerations.value(thing)});
     processHmiIndications();
 }
 
@@ -914,19 +1015,23 @@ void IntegrationPluginEverest::processHmiIndications()
             request.info->finish(error);
         else if (error != Thing::ThingErrorNoError)
             qCWarning(dcEverest()) << "HMI indication failed:" << request.indication << error;
+        if (request.indication == "TagEnrollmentActive")
+            m_hmiActiveEnrollmentThing.clear();
         m_hmiBusy = false;
         QTimer::singleShot(0, this, &IntegrationPluginEverest::processHmiIndications);
     };
     m_hmiBusy = true;
     Thing *thing = request.thing;
-    if (!thing || (request.action && (!request.info || request.info->isFinished())) || thing != rfidTarget()
+    if (!thing || request.modeGeneration != m_modeGenerations.value(thing)
+            || (request.action && (!request.info || request.info->isFinished())) || thing != rfidTarget()
             || !thing->stateValue("connected").toBool()) {
         finish(Thing::ThingErrorHardwareNotAvailable);
         return;
     }
     // A queued plug-in prompt may have become obsolete while another request ran.
     if (request.indication == "AuthRequired"
-            && (!thing->stateValue("pluggedIn").toBool() || !thing->stateValue("rfidAvailable").toBool()
+            && (thing->stateValue("accessMode").toString() != QStringLiteral("rfid")
+                || !thing->stateValue("pluggedIn").toBool() || !thing->stateValue("rfidAvailable").toBool()
                 || m_hmiAuthorizedThings.contains(thing))) {
         finish(Thing::ThingErrorNoError);
         return;
@@ -938,6 +1043,8 @@ void IntegrationPluginEverest::processHmiIndications()
         return;
     }
     EverestJsonRpcReply *reply = connection->client()->chargePointSetHmiIndication(request.indication);
+    if (request.indication == "TagEnrollmentActive")
+        m_hmiActiveEnrollmentThing = thing;
     // Destruction can happen without finished when the connection thing is removed.
     auto completed = QSharedPointer<bool>::create(false);
     connect(reply, &QObject::destroyed, this, [finish, completed]() {
@@ -952,14 +1059,18 @@ void IntegrationPluginEverest::processHmiIndications()
             return;
         }
         Thing *thing = request.thing;
-        if (!thing || thing != rfidTarget() || !request.connection
+        if (!thing || request.modeGeneration != m_modeGenerations.value(thing)
+                || thing != rfidTarget() || !request.connection
                 || request.connection->property("rfidDiscoveryGeneration").toULongLong() != request.generation) {
             finish(Thing::ThingErrorHardwareNotAvailable);
             return;
         }
-        if (request.indication != "AuthRequired")
+        if (request.indication == "TagEnrollmentActive" || request.indication == "TagEnrollmentInactive") {
             thing->setStateValue("rfidEnrollmentActive", request.indication == "TagEnrollmentActive");
+            updateRfidAvailability();
+        }
         if (request.indication == "AuthRejected" && thing->stateValue("connected").toBool()
+                && thing->stateValue("accessMode").toString() == QStringLiteral("rfid")
                 && thing->stateValue("pluggedIn").toBool() && thing->stateValue("rfidAvailable").toBool()) {
             // Keep the follow-up ahead of subsequent actions, preserving HMI event order.
             HmiRequest followup = request;
