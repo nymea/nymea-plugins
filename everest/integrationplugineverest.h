@@ -33,6 +33,9 @@
 #include "rfid/rfidproviderclient.h"
 
 #include <mqttclient.h>
+#include <QPointer>
+#include <QQueue>
+#include <QSet>
 
 class IntegrationPluginEverest: public IntegrationPlugin
 {
@@ -64,6 +67,25 @@ private:
     RfidProviderClient *m_rfidProvider = nullptr;
     Thing *rfidTarget() const;
     void updateRfidAvailability();
+    bool canChangeAccessMode(Thing *thing) const;
+    void applyAccessMode(Thing *thing, const QString &mode);
+    struct HmiRequest {
+        QPointer<Thing> thing;
+        QPointer<ThingActionInfo> info;
+        QString indication;
+        bool action;
+        QPointer<EverestConnection> connection;
+        quint64 generation;
+        quint64 modeGeneration;
+    };
+    QQueue<HmiRequest> m_hmiRequests;
+    bool m_hmiBusy = false;
+    QPointer<Thing> m_hmiActiveEnrollmentThing;
+    QSet<Thing *> m_hmiAuthorizedThings;
+    QHash<Thing *, quint64> m_modeGenerations;
+    QSet<Thing *> m_settingUpdates;
+    void enqueueHmiIndication(Thing *thing, const QString &indication, ThingActionInfo *info = nullptr);
+    void processHmiIndications();
 };
 
 #endif // INTEGRATIONPLUGINEVEREST_H
