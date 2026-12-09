@@ -32,10 +32,21 @@
 
 #include <QFileInfo>
 #include <QPointer>
+#include <QSharedPointer>
 
 #include <hardwaremanager.h>
 #include <nymeasettings.h>
 #include <network/networkdevicediscovery.h>
+
+static bool isRfidThingClass(const ThingClassId &thingClassId)
+{
+    return thingClassId == everestChargerAcRfidThingClassId || thingClassId == everestChargerPceThingClassId;
+}
+
+static bool isAcThingClass(const ThingClassId &thingClassId)
+{
+    return thingClassId == everestChargerAcThingClassId || isRfidThingClass(thingClassId);
+}
 
 IntegrationPluginEverest::IntegrationPluginEverest()
 {
@@ -48,10 +59,12 @@ void IntegrationPluginEverest::init()
     connect(m_rfidProvider, &RfidProviderClient::availabilityChanged, this, &IntegrationPluginEverest::updateRfidAvailability);
     connect(m_rfidProvider, &RfidProviderClient::tagDetected, this, [this](const QString &code, const QVariantMap &) {
         Thing *target = rfidTarget();
-        if (!target)
+        if (!target || (target->stateValue("accessMode").toString() != QStringLiteral("rfid")
+                        && !target->stateValue("rfidEnrollmentActive").toBool()))
             return;
-        emit emitEvent(Event(everestChargerAcRfidTagDetectedEventTypeId, target->id(),
-                            ParamList() << Param(everestChargerAcRfidTagDetectedEventCodeParamTypeId, code)));
+        const EventType eventType = target->thingClass().eventTypes().findByName("tagDetected");
+        emit emitEvent(Event(eventType.id(), target->id(),
+                            ParamList() << Param(eventType.paramTypes().findByName("code").id(), code)));
     });
     m_rfidProvider->probe();
     QFileInfo enableMqttFileInfo(NymeaSettings::settingsPath() + "/everest-mqtt");
@@ -424,6 +437,13 @@ void IntegrationPluginEverest::setupThing(ThingSetupInfo *info)
             if (available) {
                 thing->setStateValue(everestConnectionApiVersionStateTypeId, connection->client()->apiVersion());
 
+                const EverestJsonRpcClient::ChargerInfo chargerInfo = connection->client()->chargerInfo();
+                foreach (Thing *child, myThings().filterByParentId(thing->id()).filterByThingClassId(everestChargerPceThingClassId)) {
+                    child->setStateValue(everestChargerPceFirmwareVersionStateTypeId, chargerInfo.firmwareVersion);
+                    if (child->paramValue(everestChargerPceThingSerialNumberParamTypeId).toString() != chargerInfo.serialNumber)
+                        child->setParamValue(everestChargerPceThingSerialNumberParamTypeId, chargerInfo.serialNumber);
+                }
+
                 // Finish the bounded provider probe before choosing a new child's class.
                 QPointer<Thing> guardedThing(thing);
                 QPointer<EverestConnection> guardedConnection(connection);
@@ -441,7 +461,11 @@ void IntegrationPluginEverest::setupThing(ThingSetupInfo *info)
                             ++localConnections;
                     }
                     const bool withRfid = providerAvailable && localConnections == 1
-                            && everestRfidEligible(connection->client()->serverUrl(), connection->client()->evseInfos());
+                            && everestRfidEligible(connection->client()->serverUrl(), connection->client()->evseInfos(),
+                                    connection->client()->chargerInfo().vendor);
+                    qCDebug(dcEverest()) << "RFID charger discovery:" << "provider" << providerAvailable
+                                        << "local connections" << localConnections << "eligible" << withRfid
+                                        << "vendor" << connection->client()->chargerInfo().vendor;
 
                     // Sync things with availabe EvseInfos from this connection
 
@@ -479,6 +503,15 @@ void IntegrationPluginEverest::setupThing(ThingSetupInfo *info)
                                 ThingDescriptor descriptor(everestChargerDcThingClassId, evseInfo.id, evseInfo.description, thing->id());
                                 descriptor.setParams(ParamList() << Param(everestChargerDcThingIndexParamTypeId, evseInfo.index));
                                 descriptors.append(descriptor);
+                            } else if (withRfid && everestIsPceVendor(connection->client()->chargerInfo().vendor)) {
+                                const EverestJsonRpcClient::ChargerInfo chargerInfo = connection->client()->chargerInfo();
+                                const QString name = chargerInfo.model.isEmpty() ? evseInfo.id : chargerInfo.model;
+                                qCDebug(dcEverest()) << "-> Adding new discovered PCE charger" << name << "on" << connection->client()->serverUrl();
+                                ThingDescriptor descriptor(everestChargerPceThingClassId, name, evseInfo.description, thing->id());
+                                descriptor.setParams(ParamList()
+                                                     << Param(everestChargerPceThingIndexParamTypeId, evseInfo.index)
+                                                     << Param(everestChargerPceThingSerialNumberParamTypeId, chargerInfo.serialNumber));
+                                descriptors.append(descriptor);
                             } else {
                                 // If not a DC charger, default to AC
                                 qCDebug(dcEverest()) << "-> Adding new discovered AC charger on" << connection->client()->serverUrl();
@@ -511,7 +544,7 @@ void IntegrationPluginEverest::setupThing(ThingSetupInfo *info)
 
         connection->start();
         return;
-    } else if (thing->thingClassId() == everestChargerAcThingClassId || thing->thingClassId() == everestChargerAcRfidThingClassId || thing->thingClassId() == everestChargerDcThingClassId) {
+    } else if (isAcThingClass(thing->thingClassId()) || thing->thingClassId() == everestChargerDcThingClassId) {
 
         Thing *parentThing = myThings().findById(thing->parentId());
         EverestConnection *connection = m_everstConnections.value(parentThing);
@@ -520,9 +553,63 @@ void IntegrationPluginEverest::setupThing(ThingSetupInfo *info)
             return;
         }
 
+        if (thing->thingClassId() == everestChargerPceThingClassId && connection->available())
+            thing->setStateValue(everestChargerPceFirmwareVersionStateTypeId, connection->client()->chargerInfo().firmwareVersion);
+
         info->finish(Thing::ThingErrorNoError);
 
         connection->addThing(thing);
+        if (isRfidThingClass(thing->thingClassId())) {
+            const QString configuredMode = thing->setting("accessMode").toString();
+            thing->setStateValue("accessMode", configuredMode == QStringLiteral("rfid")
+                                    ? QStringLiteral("rfid") : QStringLiteral("free"));
+            connect(thing, &Thing::settingChanged, thing, [this, thing](const ParamTypeId &id, const QVariant &value) {
+                if (thing->thingClass().settingsTypes().findById(id).name() != "accessMode"
+                        || m_settingUpdates.contains(thing))
+                    return;
+                const QString mode = value.toString();
+                const QString accepted = thing->stateValue("accessMode").toString();
+                if ((mode == QStringLiteral("free") || mode == QStringLiteral("rfid"))
+                        && canChangeAccessMode(thing)) {
+                    applyAccessMode(thing, mode);
+                } else {
+                    qCWarning(dcEverest()) << "Rejecting access mode setting for" << thing << mode;
+                    m_settingUpdates.insert(thing);
+                    thing->setSettingValue("accessMode", accepted);
+                    m_settingUpdates.remove(thing);
+                }
+            });
+            if (configuredMode != QStringLiteral("free") && configuredMode != QStringLiteral("rfid")) {
+                m_settingUpdates.insert(thing);
+                thing->setSettingValue("accessMode", QStringLiteral("free"));
+                m_settingUpdates.remove(thing);
+            }
+            connect(thing, &Thing::stateValueChanged, thing, [this, thing](const StateTypeId &stateTypeId, const QVariant &value) {
+                const QString name = thing->thingClass().getStateType(stateTypeId).name();
+                if (name == "connected" || name == "pluggedIn" || name == "rfidEnrollmentActive")
+                    updateRfidAvailability();
+                if (name != "authorizedUsername")
+                    return;
+                if (!value.toString().isEmpty())
+                    m_hmiAuthorizedThings.insert(thing);
+                else
+                    m_hmiAuthorizedThings.remove(thing);
+            });
+            connect(connection->getEvse(thing), &EverestEvse::pluggedInChanged, thing,
+                    [this, thing](bool pluggedIn) {
+                if (!pluggedIn) {
+                    m_hmiAuthorizedThings.remove(thing);
+                    for (int i = m_hmiRequests.size() - 1; i >= 0; --i) {
+                        if (m_hmiRequests.at(i).thing == thing && m_hmiRequests.at(i).indication == "AuthRequired")
+                            m_hmiRequests.removeAt(i);
+                    }
+                } else if (thing->stateValue("accessMode").toString() == QStringLiteral("rfid")
+                           && thing->stateValue("rfidAvailable").toBool() && !m_hmiAuthorizedThings.contains(thing)) {
+                    enqueueHmiIndication(thing, "AuthRequired");
+                }
+                updateRfidAvailability();
+            });
+        }
         QTimer::singleShot(0, this, &IntegrationPluginEverest::updateRfidAvailability);
         return;
     }
@@ -530,20 +617,45 @@ void IntegrationPluginEverest::setupThing(ThingSetupInfo *info)
 
 void IntegrationPluginEverest::executeAction(ThingActionInfo *info)
 {
-    if (info->thing()->thingClassId() == everestChargerAcRfidThingClassId) {
-        const auto actionId = info->action().actionTypeId();
-        if (actionId == everestChargerAcRfidRfidEnrollmentActiveActionTypeId) {
-            info->thing()->setStateValue("rfidEnrollmentActive",
-                info->action().paramValue(everestChargerAcRfidRfidEnrollmentActiveActionRfidEnrollmentActiveParamTypeId));
-            info->finish(Thing::ThingErrorNoError);
+    if (isRfidThingClass(info->thing()->thingClassId())) {
+        ActionTypes actionTypes = info->thing()->thingClass().actionTypes();
+        const ActionType actionType = actionTypes.findById(info->action().actionTypeId());
+        if (actionType.name() == "accessMode") {
+            const QString mode = info->action().paramValue(actionType.paramTypes().findByName("accessMode").id()).toString();
+            if (mode != QStringLiteral("free") && mode != QStringLiteral("rfid")) {
+                info->finish(Thing::ThingErrorInvalidParameter);
+            } else if (info->thing()->stateValue("accessMode").toString() != mode
+                       && !canChangeAccessMode(info->thing())) {
+                info->finish(Thing::ThingErrorThingInUse);
+            } else {
+                applyAccessMode(info->thing(), mode);
+                m_settingUpdates.insert(info->thing());
+                info->thing()->setSettingValue("accessMode", mode);
+                m_settingUpdates.remove(info->thing());
+                info->finish(Thing::ThingErrorNoError);
+            }
             return;
         }
-        if (actionId == everestChargerAcRfidTagAcceptedActionTypeId || actionId == everestChargerAcRfidTagRejectedActionTypeId) {
-            qCInfo(dcEverest()) << "RFID tag"
-                << (actionId == everestChargerAcRfidTagAcceptedActionTypeId ? "accepted" : "rejected")
-                << "for" << info->thing()->name() << "- charger feedback RPC is not yet available.";
-            info->thing()->setStateValue("rfidEnrollmentActive", false);
-            info->finish(Thing::ThingErrorNoError);
+        QString indication;
+        if (actionType.name() == "rfidEnrollmentActive") {
+            const bool active = info->action().paramValue(actionType.paramTypes().findByName("rfidEnrollmentActive").id()).toBool();
+            if (active && !info->thing()->stateValue("rfidEnrollmentAvailable").toBool()) {
+                info->finish(Thing::ThingErrorHardwareNotAvailable);
+                return;
+            }
+            indication = active ? "TagEnrollmentActive" : "TagEnrollmentInactive";
+        } else if (actionType.name() == "tagAccepted" || actionType.name() == "tagRejected") {
+            if (info->thing()->stateValue("accessMode").toString() != QStringLiteral("rfid")) {
+                info->finish(Thing::ThingErrorNoError);
+                return;
+            }
+            indication = actionType.name() == "tagAccepted" ? "AuthAccepted" : "AuthRejected";
+        }
+        if (!indication.isEmpty()) {
+            if (indication == "AuthAccepted" && !info->thing()->stateValue("authorizedUsername").toString().isEmpty()
+                    && !info->thing()->stateValue("rfidEnrollmentActive").toBool())
+                m_hmiAuthorizedThings.insert(info->thing());
+            enqueueHmiIndication(info->thing(), indication, info);
             return;
         }
     }
@@ -598,7 +710,7 @@ void IntegrationPluginEverest::executeAction(ThingActionInfo *info)
         }
 
         return;
-    } else if (info->thing()->thingClassId() == everestChargerAcThingClassId || info->thing()->thingClassId() == everestChargerAcRfidThingClassId) {
+    } else if (isAcThingClass(info->thing()->thingClassId())) {
         Thing *thing = info->thing();
         Thing *parentThing = myThings().findById(thing->parentId());
         EverestConnection *connection = m_everstConnections.value(parentThing);
@@ -618,8 +730,13 @@ void IntegrationPluginEverest::executeAction(ThingActionInfo *info)
             return;
         }
 
-        if (info->action().actionTypeId() == everestChargerAcPowerActionTypeId || info->action().actionTypeId() == everestChargerAcRfidPowerActionTypeId) {
-            bool power = info->action().paramValue(thing->thingClassId() == everestChargerAcRfidThingClassId ? everestChargerAcRfidPowerActionPowerParamTypeId : everestChargerAcPowerActionPowerParamTypeId).toBool();
+        // Same action names across all AC thing classes, resolve by name
+        ActionTypes actionTypes = thing->thingClass().actionTypes();
+        const ActionType actionType = actionTypes.findById(info->action().actionTypeId());
+        const QVariant actionValue = info->action().paramValue(actionType.paramTypes().findByName(actionType.name()).id());
+
+        if (actionType.name() == "power") {
+            bool power = actionValue.toBool();
             qCDebug(dcEverest()) << "Execute power action" << power;
             EverestJsonRpcReply *reply = evse->setChargingAllowed(power) ;
             connect(reply, &EverestJsonRpcReply::finished, reply, &EverestJsonRpcReply::deleteLater);
@@ -641,8 +758,8 @@ void IntegrationPluginEverest::executeAction(ThingActionInfo *info)
                 info->thing()->setStateValue(QStringLiteral("power"), power);
                 info->finish(Thing::ThingErrorNoError);
             });
-        } else if (info->action().actionTypeId() == everestChargerAcMaxChargingCurrentActionTypeId || info->action().actionTypeId() == everestChargerAcRfidMaxChargingCurrentActionTypeId) {
-            double current = info->action().paramValue(thing->thingClassId() == everestChargerAcRfidThingClassId ? everestChargerAcRfidMaxChargingCurrentActionMaxChargingCurrentParamTypeId : everestChargerAcMaxChargingCurrentActionMaxChargingCurrentParamTypeId).toDouble();
+        } else if (actionType.name() == "maxChargingCurrent") {
+            double current = actionValue.toDouble();
             qCDebug(dcEverest()) << "Execute action set max charging current" << current << "[A]";
             EverestJsonRpcReply *reply = evse->setACChargingCurrent(current) ;
             connect(reply, &EverestJsonRpcReply::finished, reply, &EverestJsonRpcReply::deleteLater);
@@ -664,8 +781,8 @@ void IntegrationPluginEverest::executeAction(ThingActionInfo *info)
                 info->thing()->setStateValue(QStringLiteral("maxChargingCurrent"), current);
                 info->finish(Thing::ThingErrorNoError);
             });
-        } else if (info->action().actionTypeId() == everestChargerAcDesiredPhaseCountActionTypeId || info->action().actionTypeId() == everestChargerAcRfidDesiredPhaseCountActionTypeId) {
-            int phaseCount = info->action().paramValue(thing->thingClassId() == everestChargerAcRfidThingClassId ? everestChargerAcRfidDesiredPhaseCountActionDesiredPhaseCountParamTypeId : everestChargerAcDesiredPhaseCountActionDesiredPhaseCountParamTypeId).toInt();
+        } else if (actionType.name() == "desiredPhaseCount") {
+            int phaseCount = actionValue.toInt();
             qCDebug(dcEverest()) << "Execute action set phase count" << phaseCount;
             EverestJsonRpcReply *reply = evse->setACChargingPhaseCount(phaseCount);
             connect(reply, &EverestJsonRpcReply::finished, reply, &EverestJsonRpcReply::deleteLater);
@@ -768,6 +885,9 @@ void IntegrationPluginEverest::executeAction(ThingActionInfo *info)
 
 void IntegrationPluginEverest::thingRemoved(Thing *thing)
 {
+    m_hmiAuthorizedThings.remove(thing);
+    m_modeGenerations.remove(thing);
+    m_settingUpdates.remove(thing);
     qCDebug(dcEverest()) << "Remove thing" << thing;
 
     if (thing->thingClassId() == everestMqttThingClassId) {
@@ -786,7 +906,7 @@ void IntegrationPluginEverest::thingRemoved(Thing *thing)
         }
     } else if (thing->thingClassId() == everestConnectionThingClassId) {
         m_everstConnections.take(thing)->deleteLater();
-    } else if (thing->thingClassId() == everestChargerAcThingClassId || thing->thingClassId() == everestChargerAcRfidThingClassId || thing->thingClassId() == everestChargerDcThingClassId) {
+    } else if (isAcThingClass(thing->thingClassId()) || thing->thingClassId() == everestChargerDcThingClassId) {
         Thing *parentThing = myThings().findById(thing->parentId());
         EverestConnection *connection = m_everstConnections.value(parentThing);
         if (!connection)
@@ -808,10 +928,11 @@ Thing *IntegrationPluginEverest::rfidTarget() const
             continue;
         if (++localConnections > 1)
             return nullptr;
-        if (!everestRfidEligible(connection->client()->serverUrl(), connection->client()->evseInfos()))
+        if (!everestRfidEligible(connection->client()->serverUrl(), connection->client()->evseInfos(),
+                                    connection->client()->chargerInfo().vendor))
             continue;
         for (Thing *child : myThings().filterByParentId(it.key()->id())) {
-            if (child->thingClassId() != everestChargerAcRfidThingClassId
+            if (!isRfidThingClass(child->thingClassId())
                     || child->paramValue("index").toInt() != connection->client()->evseInfos().first().index)
                 continue;
             if (target)
@@ -825,6 +946,140 @@ Thing *IntegrationPluginEverest::rfidTarget() const
 void IntegrationPluginEverest::updateRfidAvailability()
 {
     Thing *target = rfidTarget();
-    for (Thing *thing : myThings().filterByThingClassId(everestChargerAcRfidThingClassId))
-        thing->setStateValue("rfidAvailable", thing == target && m_rfidProvider->ready());
+    for (Thing *thing : myThings()) {
+        if (isRfidThingClass(thing->thingClassId())) {
+            thing->setStateValue("rfidAvailable", thing == target && m_rfidProvider->ready());
+            EverestConnection *connection = m_everstConnections.value(myThings().findById(thing->parentId()));
+            EverestEvse *evse = connection ? connection->getEvse(thing) : nullptr;
+            thing->setStateValue("rfidEnrollmentAvailable", thing == target && m_rfidProvider->ready()
+                                 && thing->stateValue("connected").toBool() && evse && evse->statusKnown()
+                                 && !evse->pluggedIn()
+                                 && (thing->stateValue("accessMode").toString() == QStringLiteral("free")
+                                     || thing->stateValue("accessMode").toString() == QStringLiteral("rfid")));
+        }
+    }
+}
+
+bool IntegrationPluginEverest::canChangeAccessMode(Thing *thing) const
+{
+    EverestConnection *connection = m_everstConnections.value(myThings().findById(thing->parentId()));
+    EverestEvse *evse = connection ? connection->getEvse(thing) : nullptr;
+    return evse && thing->stateValue("connected").toBool() && evse->statusKnown() && !evse->pluggedIn();
+}
+
+void IntegrationPluginEverest::applyAccessMode(Thing *thing, const QString &mode)
+{
+    if (thing->stateValue("accessMode").toString() == mode)
+        return;
+    ++m_modeGenerations[thing];
+    m_hmiAuthorizedThings.remove(thing);
+    QList<QPointer<ThingActionInfo>> canceledActions;
+    for (int i = m_hmiRequests.size() - 1; i >= 0; --i) {
+        if (m_hmiRequests.at(i).thing == thing) {
+            canceledActions.append(m_hmiRequests.at(i).info);
+            m_hmiRequests.removeAt(i);
+        }
+    }
+    for (const QPointer<ThingActionInfo> &info : canceledActions) {
+        if (info && !info->isFinished())
+            info->finish(Thing::ThingErrorHardwareNotAvailable);
+    }
+    const bool enrollmentActive = thing->stateValue("rfidEnrollmentActive").toBool()
+            || m_hmiActiveEnrollmentThing == thing;
+    thing->setStateValue("rfidEnrollmentActive", false);
+    thing->setStateValue("authorizedUsername", QString());
+    thing->setStateValue("authorizedDisplayName", QString());
+    thing->setStateValue("authorizedTagHash", QString());
+    thing->setStateValue("accessMode", mode);
+    updateRfidAvailability();
+    if (enrollmentActive)
+        enqueueHmiIndication(thing, "TagEnrollmentInactive");
+}
+
+void IntegrationPluginEverest::enqueueHmiIndication(Thing *thing, const QString &indication, ThingActionInfo *info)
+{
+    EverestConnection *connection = m_everstConnections.value(myThings().findById(thing->parentId()));
+    m_hmiRequests.enqueue({thing, info, indication, info != nullptr, connection,
+                          connection ? connection->property("rfidDiscoveryGeneration").toULongLong() : 0,
+                          m_modeGenerations.value(thing)});
+    processHmiIndications();
+}
+
+void IntegrationPluginEverest::processHmiIndications()
+{
+    if (m_hmiBusy || m_hmiRequests.isEmpty())
+        return;
+    const HmiRequest request = m_hmiRequests.dequeue();
+    auto finish = [this, request](Thing::ThingError error) {
+        if (request.info && !request.info->isFinished())
+            request.info->finish(error);
+        else if (error != Thing::ThingErrorNoError)
+            qCWarning(dcEverest()) << "HMI indication failed:" << request.indication << error;
+        if (request.indication == "TagEnrollmentActive")
+            m_hmiActiveEnrollmentThing.clear();
+        m_hmiBusy = false;
+        QTimer::singleShot(0, this, &IntegrationPluginEverest::processHmiIndications);
+    };
+    m_hmiBusy = true;
+    Thing *thing = request.thing;
+    if (!thing || request.modeGeneration != m_modeGenerations.value(thing)
+            || (request.action && (!request.info || request.info->isFinished())) || thing != rfidTarget()
+            || !thing->stateValue("connected").toBool()) {
+        finish(Thing::ThingErrorHardwareNotAvailable);
+        return;
+    }
+    // A queued plug-in prompt may have become obsolete while another request ran.
+    if (request.indication == "AuthRequired"
+            && (thing->stateValue("accessMode").toString() != QStringLiteral("rfid")
+                || !thing->stateValue("pluggedIn").toBool() || !thing->stateValue("rfidAvailable").toBool()
+                || m_hmiAuthorizedThings.contains(thing))) {
+        finish(Thing::ThingErrorNoError);
+        return;
+    }
+    EverestConnection *connection = m_everstConnections.value(myThings().findById(thing->parentId()));
+    if (!connection || !connection->available() || connection != request.connection
+            || connection->property("rfidDiscoveryGeneration").toULongLong() != request.generation) {
+        finish(Thing::ThingErrorHardwareNotAvailable);
+        return;
+    }
+    EverestJsonRpcReply *reply = connection->client()->chargePointSetHmiIndication(request.indication);
+    if (request.indication == "TagEnrollmentActive")
+        m_hmiActiveEnrollmentThing = thing;
+    // Destruction can happen without finished when the connection thing is removed.
+    auto completed = QSharedPointer<bool>::create(false);
+    connect(reply, &QObject::destroyed, this, [finish, completed]() {
+        if (!*completed)
+            finish(Thing::ThingErrorHardwareNotAvailable);
+    });
+    connect(reply, &EverestJsonRpcReply::finished, this, [this, request, reply, finish, completed]() {
+        *completed = true;
+        reply->deleteLater();
+        if (reply->error() || reply->response().value("result").toMap().value("error").toString() != "NoError") {
+            finish(Thing::ThingErrorHardwareFailure);
+            return;
+        }
+        Thing *thing = request.thing;
+        if (!thing || request.modeGeneration != m_modeGenerations.value(thing)
+                || thing != rfidTarget() || !request.connection
+                || request.connection->property("rfidDiscoveryGeneration").toULongLong() != request.generation) {
+            finish(Thing::ThingErrorHardwareNotAvailable);
+            return;
+        }
+        if (request.indication == "TagEnrollmentActive" || request.indication == "TagEnrollmentInactive") {
+            thing->setStateValue("rfidEnrollmentActive", request.indication == "TagEnrollmentActive");
+            updateRfidAvailability();
+        }
+        if (request.indication == "AuthRejected" && thing->stateValue("connected").toBool()
+                && thing->stateValue("accessMode").toString() == QStringLiteral("rfid")
+                && thing->stateValue("pluggedIn").toBool() && thing->stateValue("rfidAvailable").toBool()) {
+            // Keep the follow-up ahead of subsequent actions, preserving HMI event order.
+            HmiRequest followup = request;
+            followup.indication = "AuthRequired";
+            m_hmiRequests.prepend(followup);
+            m_hmiBusy = false;
+            processHmiIndications();
+            return;
+        }
+        finish(Thing::ThingErrorNoError);
+    });
 }
